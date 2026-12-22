@@ -7,16 +7,26 @@ struct FTuning
 {
     double Side=2, Flight=.46, Cooldown=.30, Assembly=2, AutoPeriod=.5, SalePeriod=8;
     int Price=5, Goal=500, Batch=8, Backlog=96;
-    double PerfectWindow=.7, PressTime=.85, SeasonTime=.65;
+    double CriticalChance=.40, NodeRadius=4, PressGoal=.35;
+    double CookRate(int Power) const
+    {
+        constexpr double Rates[]={.35,.65,1.,1.3,1.55};
+        return 40/Side*Rates[FMath::Clamp(Power,0,4)];
+    }
+    double CrustRate(int Power) const
+    {
+        constexpr double Rates[]={0.,.35,1.,1.7,2.35};
+        return 80/Side*Rates[FMath::Clamp(Power,0,4)];
+    }
     int Bonus(int Hits) const
     {
         constexpr int Values[]={0,1,3,5,7};
-        return Values[FMath::Clamp(Hits,0,4)];
+        return Values[FMath::Clamp(Hits,0,4)]+2*FMath::Max(0,Hits-4);
     }
-    float Reach=300, Walk=330, Sprint=590, Sensitivity=.13f;
+    float Reach=300, Walk=330, Sprint=590, Dash=900, Sensitivity=.13f;
 };
 
-enum class EHeat : uint8 { Empty, First, Ready, Flying, Second, Done, Raw, Pressing, Season };
+enum class EHeat : uint8 { Empty, First, Ready, Flying, Second, Done };
 constexpr int LayerCount=5;
 const TCHAR* Ingredient(int Index);
 const TCHAR* Grade(int Hits);
@@ -37,22 +47,17 @@ struct FSlot
     EHeat Heat=EHeat::Empty;
     int Serial=0;
     double Age=0;
-    double FirstSeconds=0;
-    bool UnderPressed=false, OverPressed=false;
-    bool HandSeasoned=false, SeasonedOnTime=false, HandFlipped=false;
-    FPattyQuality Quality(const FTuning& T) const;
-    int Score(const FPattyQuality& Q,bool HandLift) const;
+    double Contact[2]={}, Pressed[2]={}, Brown[2]={};
+    double Cook=0, JuiceLoss=0;
+    int Flips=0, Criticals=0;
+    uint8 Tried=0;
+    bool Pressing=false, HandFlipped=false;
+    int Face() const {return Flips%2;}
+    bool OnPlate() const {return Heat!=EHeat::Empty && Heat!=EHeat::Flying;}
+    int Node(const FTuning& T) const;
+    FPattyQuality Quality() const;
+    int Score(const FTuning& T,bool HandLift) const;
     void Enter(EHeat Next,double Elapsed=0){ Heat=Next; Age=Elapsed; }
-    bool Preparing() const { return Heat==EHeat::Raw || Heat==EHeat::Pressing || Heat==EHeat::Season; }
-    double TargetTime(const FTuning& T) const
-    {
-        return Heat==EHeat::Pressing?T.PressTime:Heat==EHeat::Season?T.SeasonTime:T.Side;
-    }
-    bool InPrepZone(const FTuning& T) const
-    {
-        return Age+1e-9>=TargetTime(T) && Age<=TargetTime(T)+T.PerfectWindow+1e-9;
-    }
-    bool OnTime(const FTuning& T) const { return Age<=T.PerfectWindow+1e-9; }
 };
 
 struct FGrill
@@ -61,12 +66,17 @@ struct FGrill
     FSlot Cells[64];
     int Side=1, Width=1, Serial=0;
     double NextSwing=0;
+    int Power=2;
+    FRandomStream Dice{9173};
+    int LastCriticals=0, LastRolls=0;
+    int AdjustPower(int Delta){return Power=FMath::Clamp(Power+Delta,0,4);}
+    const TCHAR* PowerName() const;
     bool Active(int I) const { return I>=0 && I<64 && I%8<Side && I/8<Side; }
     int Count(EHeat H) const;
     int Load();
     int Advance(double Dt,const FTuning& T);
     int Target(FVector2D Point) const;
-    TArray<int> Select(FVector2D Point,EHeat State=EHeat::Ready) const;
+    TArray<int> Select(FVector2D Point,EHeat State=EHeat::Ready,bool AllOnPlate=false) const;
     int Swing(FVector2D Point,double Now,const FTuning& T,bool Manual=true);
 };
 struct FLedger
@@ -81,13 +91,14 @@ struct FLedger
         int Points=0;
     };
     TArray<FPortion> Portions;
-    int StockBonus=0, SoldBonus=0;
+    int StockBonus=0, SoldBonus=0, Carried=0, CarriedBonus=0;
+    int CarryValue(int Price) const {return Carried*Price+CarriedBonus;}
     int NextGrade() const { return Portions.IsEmpty()?0:Portions[0].Points; }
     int Value(int Price) const { return Stock*Price+StockBonus; }
     bool Balanced(int Price) const
     {
         return Raw>=0 && Meat>=0 && Layers>=0 && Layers<=LayerCount && !(Layers && Active)
-            && Made==Stock+Sold && Coins+Spent==Price*Sold+SoldBonus && Collected==Meat+Queue+Active+Made+(Layers>=2)
+            && Stock>=0 && Carried>=0 && Made==Stock+Carried+Sold && Coins+Spent==Price*Sold+SoldBonus && Collected==Meat+Queue+Active+Made+(Layers>=2)
             && Portions.Num()==Collected-Made;
     }
 };
@@ -130,12 +141,14 @@ struct FRun
     void Step(double Delta);
     int TakeRaw();
     bool StartPress(FVector2D Point);
-    void EndPress(bool Cancel);
+    void EndPress();
+    int PressTarget=INDEX_NONE;
     int UseGrill(FVector2D Point);
     bool Manual() const { return Book.Layers || !(Assembler || Dispatch); }
     bool AddLayer(int Index);
     bool Pack();
     int Submit();
+    int PickUp();
     int Sell();
     double Rate(bool Sales) const;
     void Check() const { ensure(Book.Balanced(Tune.Price)); }

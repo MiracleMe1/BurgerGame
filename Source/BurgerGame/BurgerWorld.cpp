@@ -57,6 +57,7 @@ void ABurgerMode::Tick(float Delta)
     if(P && P->GetPawn()) Room->UpdateColdRoom(P->GetPawn()->GetActorLocation(),Run.Now,Delta);
     if(FParse::Param(FCommandLine::Get(),TEXT("BurgerSmoke")) || FParse::Param(FCommandLine::Get(),TEXT("BurgerPackedSmoke"))) Smoke();
     Room->Produce(Run);
+    if(auto* Cook=P?Cast<ABurgerCook>(P->GetPawn()):nullptr) Room->UpdateTray(Cook,Run.Book.Carried>0);
     Room->Draw(Run.Grid,Run.Tune,P?P->Aim:FVector2D(-1,-1));
 }
 
@@ -68,7 +69,7 @@ void ABurgerPilot::SetupInputComponent()
     Mapping=NewObject<UInputMappingContext>(this);
     TArray<FKey> Keys={EKeys::W,EKeys::S,EKeys::A,EKeys::D,EKeys::MouseX,EKeys::MouseY,
         EKeys::LeftShift,EKeys::LeftMouseButton,EKeys::E,EKeys::Tab,EKeys::Escape,
-        EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::R};
+        EKeys::One,EKeys::Two,EKeys::Three,EKeys::Four,EKeys::Five,EKeys::Six,EKeys::Seven,EKeys::R,EKeys::RightMouseButton,EKeys::MouseScrollUp,EKeys::MouseScrollDown};
     for(int K=0;K<Keys.Num();++K)
     {
         auto* Action=NewObject<UInputAction>(Mapping);
@@ -78,7 +79,7 @@ void ABurgerPilot::SetupInputComponent()
         // PIE can consume Escape before the player controller sees it.
         if(Keys[K]==EKeys::Escape) Mapping->MapKey(Action,EKeys::P);
         IC->BindAction(Action,K<6?ETriggerEvent::Triggered:ETriggerEvent::Started,this,&ABurgerPilot::Press,K);
-        if(K==6 || K==7)
+        if(K==6 || K==19)
             for(auto Event:{ETriggerEvent::Completed,ETriggerEvent::Canceled})
                 IC->BindAction(Action,Event,this,&ABurgerPilot::Release,K);
     }
@@ -88,6 +89,7 @@ void ABurgerPilot::BeginPlay()
 {
     Super::BeginPlay();
     Mode=GetWorld()->GetAuthGameMode<ABurgerMode>();
+    if(Mode && !FParse::Param(FCommandLine::Get(),TEXT("BurgerSmoke"))) Mode->Run.Grid.Dice.GenerateNewSeed();
     LoadSensitivity();
     if(auto* S=ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(GetLocalPlayer()))
         S->AddMappingContext(Mapping,0);
@@ -153,29 +155,47 @@ void ABurgerPilot::Press(const FInputActionValue& Value,int Key)
         case 2: case 3: Cook->AddMovementInput(Cook->GetActorRightVector(),Key==3?1:-1); break;
         case 4: AddYawInput(Value.Get<float>()*LookScale); break;
         case 5: AddPitchInput(-Value.Get<float>()*LookScale); break;
-        case 6: Cook->GetCharacterMovement()->MaxWalkSpeed=Mode->Run.Tune.Sprint; break;
+        case 6:
+            Sprinting=true;
+            if(Mode->Run.Now>=DashReady)
+            {
+                DashUntil=Mode->Run.Now+.22;
+                DashReady=Mode->Run.Now+1.25;
+            }
+            Cook->GetCharacterMovement()->MaxWalkSpeed=Mode->Run.Now<DashUntil?Mode->Run.Tune.Dash:Mode->Run.Tune.Sprint;
+            break;
         case 7:
             FocusTarget();
-            if(Target==EStation::Grill && Mode->Run.StartPress(Aim)) break;
-            Holding=Mode->Run.Grid.Width>1;
-            Swing();
+            if(Target==EStation::HeatDial) SetPower(1);
+            else Swing();
             break;
         case 8: Use(); break;
+        case 19:
+            FocusTarget();
+            if(Target==EStation::HeatDial) SetPower(-1);
+            else if(Target==EStation::Grill) Mode->Run.StartPress(Aim);
+            break;
+        case 20: case 21:
+            FocusTarget();
+            if(Target==EStation::HeatDial) SetPower(Key==20?1:-1);
+            break;
     }
+}
+void ABurgerPilot::SetPower(int Delta)
+{
+    auto& G=Mode->Run.Grid;
+    G.AdjustPower(Delta);
+    Feedback(FString::Printf(TEXT("火力 %d / 5    %s"),G.Power+1,G.PowerName()),1);
 }
 void ABurgerPilot::Release(int Key)
 {
-    if(Key==7)
+    if(Key==19 && Mode) Mode->Run.EndPress();
+    if(Key==6 && Mode)
     {
-        Holding=false;
-        if(Mode && Mode->Run.Grid.Cells[0].Heat==Burger::EHeat::Pressing)
-        {
-            FocusTarget();
-            Mode->Run.EndPress(Panel!=EPanel::Play || Target!=EStation::Grill || Mode->Run.Grid.Target(Aim)!=0);
-        }
+        Sprinting=false;
+        DashUntil=0;
+        if(auto* Cook=Cast<ABurgerCook>(GetPawn())) Cook->GetCharacterMovement()->MaxWalkSpeed=Mode->Run.Tune.Walk;
     }
-    if(Key==6 && Mode) if(auto* Cook=Cast<ABurgerCook>(GetPawn()))
-        Cook->GetCharacterMovement()->MaxWalkSpeed=Mode->Run.Tune.Walk;
 }
 void ABurgerPilot::FocusTarget()
 {
@@ -208,6 +228,11 @@ void ABurgerPilot::Use()
         else if(!R.AddLayer(Tray)) Feedback(R.Book.Layers==0 && !R.Book.Meat?
             TEXT("先去烤架收取熟肉"):FString::Printf(TEXT("请先放%s"),Burger::Ingredient(R.Book.Layers)),3);
     }
+    else if(Target==EStation::Stock)
+    {
+        const int N=R.PickUp();
+        if(N) Feedback(FString::Printf(TEXT("取餐 × %d   送到 SERVE 出餐口"),N),1);
+    }
     else if(Target==EStation::Sell) R.Sell();
 }
 FString ABurgerPilot::Prompt() const
@@ -221,17 +246,23 @@ FString ABurgerPilot::Prompt() const
         return TEXT("E  打开冷库门");
     if(!Inside && Mode->Room && Mode->Room->DoorOpen && !Mode->Room->Visited && !B.Raw)
         return TEXT("走进冷库，瞄准货架上的肉饼按 E");
+    if(Target==EStation::HeatDial)
+        return FString::Printf(TEXT("火力 %d / 5   %s    滚轮调节   左键升火 / 右键降火"),G.Power+1,G.PowerName());
+    if(Target==EStation::Sell) return B.Carried?FString::Printf(TEXT("E  出餐 × %d   +%d 金币"),B.Carried,B.CarryValue(R.Tune.Price)):
+        B.Stock?TEXT("先去 STOCK 取餐"):TEXT("请把做好的汉堡送来");
+    if(Target==EStation::Stock && B.Stock) return FString::Printf(TEXT("E  端起库存 × %d    价值 %d"),B.Stock,B.Value(R.Tune.Price));
+    if(B.Carried && !(Target==EStation::Stack && (B.Layers || B.Meat)) && Target!=EStation::Grill && !Inside)
+        return FString::Printf(TEXT("手持 %d 份   送到条纹棚下的 SERVE 出餐口"),B.Carried);
     if(Target==EStation::Shop) return TEXT("E  打开升级终端");
     if(Target==EStation::Stack)
     {
-        if(!R.Manual()) return B.Meat?FString::Printf(TEXT("E  提交 %d 块自动拼装"),B.Meat):TEXT("自动拼装台  /  等待熟肉");
-        if(B.Layers==LayerCount) return FString::Printf(TEXT("%s汉堡  %d 金币   E  入库"),Grade(B.NextGrade()),R.Tune.Price+R.Tune.Bonus(B.NextGrade()));
+        if(!R.Manual()) return B.Meat?FString::Printf(TEXT("E  提交 %d 块自动拼装"),B.Meat):B.Stock?TEXT("去 STOCK 取餐，再送到 SERVE 出餐口"):TEXT("自动拼装台  /  等待熟肉");
+        if(B.Layers==LayerCount) return FString::Printf(TEXT("%s汉堡  %d 金币   E  端起送餐"),Grade(B.NextGrade()),R.Tune.Price+R.Tune.Bonus(B.NextGrade()));
         if(!B.Layers && !B.Meat) return TEXT("先去 GRILL 收取一块熟肉");
         return FString::Printf(TEXT("%d / %d    %s%s"),B.Layers+1,LayerCount,
             Tray==B.Layers?TEXT("E  放上"):TEXT("瞄准金边食材盘  /  "),Ingredient(B.Layers));
     }
-    if(Target==EStation::Sell) return B.Stock?FString::Printf(TEXT("E  售出 %d  +%d 金币"),B.Stock,B.Value(R.Tune.Price)):TEXT("等待成品入库");
-    if(Target==EStation::Stock) return FString::Printf(TEXT("库存 %d   前往 SELL 出售"),B.Stock);
+    if(Target==EStation::Stock) return TEXT("库存为空");
     if(Inside)
     {
         if(R.Robot) return TEXT("已开启自动供料");
@@ -246,48 +277,30 @@ FString ABurgerPilot::Prompt() const
         if(I!=INDEX_NONE)
         {
             const auto& C=G.Cells[I];
-            if(C.Heat==EHeat::Raw) return TEXT("1 / 4   按住左键压肉，指针进绿区时松开");
-            if(C.Heat==EHeat::Pressing || C.Heat==EHeat::Season)
-            {
-                const bool Press=C.Heat==EHeat::Pressing;
-                const TCHAR* Action=Press?TEXT("松开左键"):TEXT("按 E 撒盐和胡椒");
-                const double Left=C.TargetTime(R.Tune)-C.Age;
-                if(Left>0) return FString::Printf(TEXT("%d / 4   %.1f 秒后%s"),Press?1:2,Left,Action);
-                if(C.InPrepZone(R.Tune)) return FString::Printf(TEXT("现在%s！   %s"),Action,Press?TEXT("厚薄刚好"):TEXT("精准 +1"));
-                return Press?TEXT("立即松开左键，肉汁已流失"):TEXT("按 E 继续   已错过调味加分");
-            }
-            if(C.Heat==EHeat::Ready || C.Heat==EHeat::Done)
-            {
-                const bool Flip=C.Heat==EHeat::Ready;
-                const int Count=G.Select(Aim,C.Heat).Num();
-                if(Count==1)
-                {
-                    const TCHAR* Action=Flip?TEXT("左键翻面"):TEXT("E 出锅");
-                    if(C.OnTime(R.Tune)) return FString::Printf(TEXT("现在%s！   %s    %.1f 秒"),Action,Flip?TEXT("保住脆壳"):TEXT("锁住肉汁"),R.Tune.PerfectWindow-C.Age);
-                    return FString::Printf(TEXT("尽快%s   %s"),Action,Flip?TEXT("脆壳正在变焦"):TEXT("肉汁正在流失"));
-                }
-            }
-            if(C.Heat==EHeat::Done) return FString::Printf(TEXT("E  收熟肉 × %d"),G.Select(Aim,C.Heat).Num());
             if(C.Heat==EHeat::Empty && B.Raw) return FString::Printf(TEXT("E  下肉 × %d"),FMath::Min(B.Raw,G.Select(Aim,C.Heat).Num()));
-            if(C.Heat==EHeat::Ready) return FString::Printf(TEXT("左键  翻面 × %d"),G.Select(Aim).Num());
-            if(C.Heat==EHeat::Flying) return TEXT("翻面中…");
-            if(G.Side==1 && (C.Heat==EHeat::First || C.Heat==EHeat::Second))
-                return FString::Printf(TEXT("%d / 4   %.1f 秒后进入绿区   %s"),C.Heat==EHeat::First?3:4,R.Tune.Side-C.Age,
-                    C.Heat==EHeat::First?TEXT("左键翻面保脆壳"):TEXT("E 出锅保汁"));
-            if(C.Heat==EHeat::First || C.Heat==EHeat::Second)
-                return FString::Printf(TEXT("第 %d 面  %.1f 秒    %s"),C.Heat==EHeat::First?1:2,R.Tune.Side-C.Age,
-                    C.Heat==EHeat::First?TEXT("金黄后左键翻面"):TEXT("变绿后按 E 收肉"));
+            if(C.Heat==EHeat::Flying) return TEXT("翻面中，腾空暂停受热");
+            if(C.OnPlate())
+            {
+                const int Node=C.Node(R.Tune);
+                if(Node!=INDEX_NONE)
+                    return FString::Printf(TEXT("熟度 %d%% 节点   左键翻面   %.0f%% 暴击率%s"),(Node+1)*20,
+                        R.Tune.CriticalChance*100,C.Heat==EHeat::Done?TEXT("   /   E 出锅"):TEXT(""));
+                if(C.Heat==EHeat::Done) return FString::Printf(TEXT("E  出锅 × %d   /   左键继续翻面"),G.Select(Aim,C.Heat).Num());
+                if(C.Pressing) return TEXT("按压中   松开右键停压   /   左键翻面");
+                if(C.Cook>=40 && !C.Flips) return TEXT("左键翻面，让另一面接触烤盘");
+                return TEXT("左键翻面   /   按住右键压肉   /   绿区翻面可暴击");
+            }
         }
     }
-    if(G.Cells[0].Preparing()) return TEXT("瞄准 GRILL 中央的肉饼继续制作");
-    if(G.Count(EHeat::Ready) && !R.Robot) return TEXT("瞄准金黄肉饼，左键翻面");
-    if(G.Count(EHeat::Done) && !R.Collector) return TEXT("瞄准绿色肉饼，按 E 收肉");
+    if(B.Carried) return TEXT("已端起汉堡，送到 SERVE 出餐口");
+    if(G.Count(EHeat::Done) && !R.Collector) return TEXT("肉饼已熟，瞄准肉饼按 E 出锅");
+    if(G.Count(EHeat::Ready) && !R.Robot) return TEXT("瞄准肉饼，左键翻面");
     if(B.Raw) return TEXT("瞄准 GRILL 空格，按 E 下肉");
     if(B.Layers || B.Meat) return R.Manual()?TEXT("到右侧 STACK 拼装汉堡"):TEXT("到 STACK 提交熟肉");
-    if(B.Stock) return TEXT("前往 SELL 销售台，按 E 出售");
+    if(B.Stock) return TEXT("去 STOCK 取餐，再送到 SERVE 出餐口");
     if(B.Coins>=Catalog()[0].Cost && R.Owned.IsEmpty()) return TEXT("按 Tab 购买加宽锅铲");
     if(B.Active) return TEXT("正在自动拼装，可继续烹饪");
-    if(G.Count(EHeat::First) || G.Count(EHeat::Second) || G.Count(EHeat::Flying)) return TEXT("煎制中…  金黄翻面，绿色收肉");
+    if(G.Count(EHeat::First) || G.Count(EHeat::Second) || G.Count(EHeat::Flying)) return TEXT("煎制中…  左键翻面，按住右键压肉");
     return R.Robot?TEXT("烤架自动运行中"):TEXT("去烤炉左侧的雪花冷库，按 E 开门");
 }
 void ABurgerPilot::PlayerTick(float Delta)
@@ -297,11 +310,16 @@ void ABurgerPilot::PlayerTick(float Delta)
     if(Mode->Run.Won && Panel!=EPanel::Won) Menu(EPanel::Won);
     if(Panel!=EPanel::Play || Mode->Perf){View->Refresh(this);return;}
     FocusTarget();
-    if(Mode->Run.Grid.Cells[0].Heat==Burger::EHeat::Pressing &&
-        (Target!=EStation::Grill || Mode->Run.Grid.Target(Aim)!=0)) Mode->Run.EndPress(true);
-    if(Holding) Swing();
+    auto& R=Mode->Run;
+    if(R.PressTarget!=INDEX_NONE && (Target!=EStation::Grill || R.Grid.Target(Aim)!=R.PressTarget ||
+        !R.Grid.Cells[R.PressTarget].Pressing)) R.EndPress();
     if(auto* Cook=Cast<ABurgerCook>(GetPawn()))
-        Cook->Pose((Mode->Run.Now-SwingAt)/Mode->Run.Tune.Cooldown,Mode->Run.Grid.Width);
+    {
+        auto* Move=Cook->GetCharacterMovement();
+        Move->MaxWalkSpeed=!Sprinting?R.Tune.Walk:R.Now<DashUntil?R.Tune.Dash:R.Tune.Sprint;
+        Move->MaxAcceleration=Sprinting && R.Now<DashUntil?6500:2048;
+        Cook->Pose((R.Now-SwingAt)/R.Tune.Cooldown,R.Grid.Width);
+    }
     View->Refresh(this);
 }
 void ABurgerPilot::Feedback(const FString& Message,int Sound)
@@ -340,7 +358,7 @@ void ABurgerPilot::Menu(EPanel Next)
     if(Panel==EPanel::Settings) SaveSensitivity();
     Panel=Next;
     Release(6);
-    Release(7);
+    Release(19);
     UGameplayStatics::SetGamePaused(this,Panel==EPanel::Pause || Panel==EPanel::Settings || Panel==EPanel::Won);
     bShowMouseCursor=Panel!=EPanel::Play;
     if(bShowMouseCursor) SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false));
@@ -423,48 +441,69 @@ void ABurgerMode::Smoke()
             ++Shot; ActionAt=Run.Now+.35; break;
         case 5: case 25:
             if(Room->DoorTravel!=0) return;
+            if(Shot==5 && Run.Book.Sold==0){Look({-106,0,69});Shot=50;break;}
             Look({0,0,91}); break;
-        case 6: P->Use(); Shot=30; ActionAt=Run.Now+.25; break;
+        case 50:
+            if(P->Target!=EStation::HeatDial) return;
+            P->Press(FInputActionValue(true),20);
+            if(Run.Grid.Power!=3) return;
+            ++Shot; ActionAt=Run.Now+.3; break;
+        case 51:
+            Snap(TEXT("BurgerKnob.png")); ++Shot; ActionAt=Run.Now+.18; break;
+        case 52:
+            P->Press(FInputActionValue(true),21);
+            if(Run.Grid.Power!=2) return;
+            Look({0,0,91});Shot=6;break;
+        case 6:
+            P->Use(); Shot=30; ActionAt=Run.Now+.12; break;
         case 30:
-            P->Press(FInputActionValue(true),7);
-            Shot=31; ActionAt=Run.Now+Run.Tune.PressTime+.25; break;
+            P->Press(FInputActionValue(true),19);
+            Shot=31; ActionAt=Run.Now+.48; break;
         case 31:
             Snap(TEXT("BurgerPress.png"));
-            P->Release(7);
-            Shot=32; ActionAt=Run.Now+Run.Tune.SeasonTime+.25; break;
+            P->Release(19);
+            Shot=32; break;
         case 32:
-            P->Use(); Shot=33; ActionAt=Run.Now+.18; break;
-        case 33:
-            Snap(TEXT("BurgerSeason.png"));
-            Shot=7; break;
-        case 7:
-            if(!Run.Grid.Count(Burger::EHeat::Ready)) return;
-            Shot=34; ActionAt=Run.Now+.1; break;
-        case 34:
+        {
+            const auto& C=Run.Grid.Cells[0];
+            if(C.Cook<20*(C.Flips+1)-1.) return;
             Snap(TEXT("BurgerReady.png"));
-            Shot=8; ActionAt=Run.Now+.2; break;
-        case 8:
-            P->Press(FInputActionValue(true),7); P->Release(7);
-            ++Shot; break;
+            Shot=33; ActionAt=Run.Now+.06; break;
+        }
+        case 33:
+            P->Press(FInputActionValue(true),7);
+            Shot=34; ActionAt=Run.Now+Run.Tune.Flight+.1; break;
+        case 34:
+            if(Run.Grid.Cells[0].Flips==1) Shot=30;
+            else if(Run.Grid.Cells[0].Flips==2) Shot=32;
+            else Shot=9;
+            break;
         case 9:
             if(!Run.Grid.Count(Burger::EHeat::Done)) return;
-            Shot=35; ActionAt=Run.Now+.1; break;
+            Shot=35; ActionAt=Run.Now+.15; break;
         case 35:
             if(Run.Book.Sold==2){ Shot=36; ActionAt=Run.Now+2.4; break; }
             Snap(TEXT("BurgerCrust.png"));
-            Shot=10; ActionAt=Run.Now+.15; break;
+            Shot=10; ActionAt=Run.Now+.08; break;
         case 36:
             Snap(TEXT("BurgerOverdone.png"));
             Shot=10; ActionAt=Run.Now+.15; break;
         case 10:
+        {
+            const auto& C=Run.Grid.Cells[0];
+            if(C.Flips!=3 || C.Tried!=7 || C.Pressed[0]<.35 || C.Pressed[1]<.35) return;
+            const int Score=C.Score(Run.Tune,true);
+            if(Run.Book.Sold<2 && Score<4) return;
+            UE_LOG(LogTemp,Display,TEXT("BURGER_COOK flips=%d crits=%d grade=%d"),C.Flips,C.Criticals,Score);
             P->Use();
-            if(Run.Book.NextGrade()!=(Run.Book.Sold==2?1:4)) return;
+            if(!Run.Book.Meat || Run.Book.NextGrade()!=Score) return;
             ++Shot; break;
+        }
         case 11:
             if(Cook->GetActorLocation().Y<145){Cook->AddMovementInput(FVector::RightVector);return;}
             ++Shot; ActionAt=Run.Now+.5; break;
         case 12:
-            if(Run.Book.Stock==1){Shot=17;return;}
+            if(Run.Book.Carried==1){Shot=17;return;}
             if(Run.Book.Layers==Burger::LayerCount) Look({0,244,96});
             else Look({-46,244.+25*(Run.Book.Layers-2),95});
             break;
@@ -479,14 +518,23 @@ void ABurgerMode::Smoke()
         case 14:
             if(!Run.Book.Stock && Run.Book.Layers==4) Snap(TEXT("BurgerLayers.png"));
             Shot=12; ActionAt=Run.Now+.04; break;
-        case 17: Look({-220,320,90}); break;
+        case 17:
+            if(Cook->GetActorLocation().Y>98){Cook->AddMovementInput(-FVector::RightVector);return;}
+            Look({-220,290,148}); break;
         case 18:
-            if(Run.Book.Stock!=1) return;
-            P->Use(); ++Shot; ActionAt=Run.Now+.5; break;
+            if(Run.Book.Carried!=1 || P->Target!=EStation::Sell) return;
+            Snap(TEXT("BurgerServe.png"));
+            Shot=53;ActionAt=Run.Now+.3;break;
+        case 53:
+        {
+            const int Expected=Run.Book.Coins+Run.Book.CarryValue(Run.Tune.Price);
+            P->Use();
+            if(Run.Book.Carried || Run.Book.Coins!=Expected) return;
+            Shot=19; ActionAt=Run.Now+.5; break;
+        }
         case 19:
-            if(Run.Book.Sold<=2 && Run.Book.Coins==Run.Book.Sold*12){Shot=2;return;}
-            if(Run.Book.Sold!=3 || Run.Book.Coins!=30) return;
-            UE_LOG(LogTemp,Display,TEXT("BURGER_PRICES perfect=12+12 overdone=6 total=%d"),Run.Book.Coins);
+            if(Run.Book.Sold<3){Shot=2;return;}
+            UE_LOG(LogTemp,Display,TEXT("BURGER_PRICES delivered=3 total=%d"),Run.Book.Coins);
             P->Press(FInputActionValue(true),9); ++Shot; ActionAt=Run.Now+.5; break;
         case 20:
             Snap(TEXT("BurgerShop.png")); ++Shot; ActionAt=Run.Now+.5; break;

@@ -13,7 +13,7 @@ class UTextRenderComponent;
 struct FInputActionValue;
 using FBatch = UInstancedStaticMeshComponent;
 UENUM()
-enum class EStation : uint8 { None, Grill, Supply, Stack, Stock, Sell, Shop, ColdDoor };
+enum class EStation : uint8 { None, Grill, Supply, Stack, Stock, Sell, Shop, ColdDoor, HeatDial };
 enum class EPanel { Play, Shop, Pause, Settings, Won };
 
 UCLASS()
@@ -82,7 +82,13 @@ public:
     void UpdateColdRoom(FVector Player,double Now,double Delta);
     bool InsideColdRoom(FVector Player) const;
     TArray<FBatch*> Heat;
-    FBatch* Seasoning[2]={};
+    FBatch* DialGrip=nullptr;
+    FBatch* DialIndex=nullptr;
+    FBatch* CarryPlate=nullptr;
+    FBatch* CarryLayers[Burger::LayerCount]={};
+    int LastPower=-1;
+    void CreatePass(ABurgerFixture* Pass);
+    void UpdateTray(ABurgerCook* Cook,bool Visible);
     FBatch* Crust=nullptr;
     FBatch* Juices=nullptr;
     FBatch* PressPlate=nullptr;
@@ -152,7 +158,9 @@ public:
     FVector2D Aim{-1,-1};
     int Tray=INDEX_NONE;
     double SwingAt=-1;
-    bool Holding=false;
+    bool Sprinting=false;
+    double DashUntil=0, DashReady=0;
+    void SetPower(int Delta);
     FString Notice;
     double NoticeUntil=0, LastTone=-1;
     UPROPERTY() TObjectPtr<class UAudioComponent> Speaker;

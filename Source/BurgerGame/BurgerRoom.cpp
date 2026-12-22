@@ -182,6 +182,68 @@ void ABurgerRoom::UpdateColdRoom(FVector Player,double Now,double Delta)
     Doors[1]->SetRelativeLocation({Offset,0,0});
 }
 
+void ABurgerRoom::CreatePass(ABurgerFixture* Pass)
+{
+    auto* Mount=Pass->GetRootComponent();
+    auto* Frame=Group(0x102e49,true,Mount);
+    auto* Trim=Group(0xffb337,true,Mount);
+    auto* Cream=Group(0xfff1d4,true,Mount);
+    auto* Canopy=Group(0xf44a3c,true,Mount);
+    auto* Lamp=Group(0x50f4dd,false,Mount);
+    auto Add=[](FBatch* Part,FVector P,FVector S,double Pitch=0.)
+    {
+        Part->AddInstance(FTransform(FRotator(0,0,Pitch),P,S/100));
+    };
+    for(double X:{-53.,53.})
+    {
+        Add(Frame,{X,-20,61},{8,12,122});
+        Add(Trim,{X,-27,61},{3,2,114});
+        Add(Lamp,{X,-28,105},{7,7,3},90);
+    }
+    Add(Frame,{0,-21,113},{122,16,26});
+    Add(Trim,{0,-30,101},{123,2,3});
+    Add(Frame,{0,-37,2},{124,75,4});
+    Add(Cream,{0,-40,4},{106,65,2});
+    for(int I=0;I<11;++I)
+    {
+        const double X=(I-5)*11.;
+        auto* Stripe=I%2?Cream:Canopy;
+        Add(Stripe,{X,-35,133},{11,53,5},-14);
+        Add(Stripe,{X,-60,123},{11,4,12});
+    }
+    Pass->Label->SetRelativeLocation({0,-32,107});
+    Pass->Label->SetWorldSize(15);
+    Pass->Label->SetText(FText::FromString(TEXT("SERVE")));
+    auto* Opening=NewObject<UBoxComponent>(this);
+    Opening->SetupAttachment(Mount);
+    Opening->SetRelativeLocation({0,-30,53});
+    Opening->InitBoxExtent({58,9,53});
+    Opening->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+    Opening->SetCollisionResponseToAllChannels(ECR_Ignore);
+    Opening->SetCollisionResponseToChannel(ECC_Visibility,ECR_Block);
+    Opening->RegisterComponent();
+    Stations.Add(Opening,EStation::Sell);
+}
+
+void ABurgerRoom::UpdateTray(ABurgerCook* Cook,bool Visible)
+{
+    if(!CarryPlate && !Visible) return;
+    if(!CarryPlate)
+    {
+        CarryPlate=Group(0xfff1d4,false,Cook->Eye);
+        CarryPlate->AddInstance(FTransform(FQuat::Identity,{36,12,-13},{.162,.162,.009}));
+        for(int I=0;I<Burger::LayerCount;++I)
+        {
+            CarryLayers[I]=Group(0xffffff,false,Cook->Eye,Stack[I]->GetStaticMesh());
+            CarryLayers[I]->AddInstance(LayerPose(I,{36,12,-12.55},.51));
+        }
+    }
+    CarryPlate->SetVisibility(Visible);
+    for(auto* Part:CarryLayers) Part->SetVisibility(Visible);
+    Cook->Blade->SetVisibility(!Visible);
+    Cook->Grip->SetVisibility(!Visible);
+}
+
 bool ABurgerRoom::Build()
 {
     TMap<EStation,ABurgerFixture*> ByRole;
@@ -196,6 +258,7 @@ bool ABurgerRoom::Build()
     Grill=ByRole[EStation::Grill];
     ColdRoom=ByRole[EStation::Supply];
     if(!BuildColdRoom()) return false;
+    CreatePass(ByRole[EStation::Sell]);
     auto* Top=Grill->GetRootComponent();
     auto* Bench=ByRole[EStation::Stack]->GetRootComponent();
     Guide=Group(0xffcb16,true,Bench);
@@ -223,8 +286,25 @@ bool ABurgerRoom::Build()
     }
     for(uint32 C:{0u,0xf54152u,0xffb316u,0xd87530u,0x78412bu,0x5ceb84u,0xf54152u,0xf54152u,0xf54152u}) Heat.Add(Group(C,false,Top));
     Tiles=Group(0x586781,true,Top);
-    Seasoning[0]=Group(0xfff6df,true,Top);
-    Seasoning[1]=Group(0x361d16,true,Top);
+    auto* Dials=Group(0xcc3724,false,Top);
+    DialGrip=Group(0xf65a32,true,Top);
+    DialIndex=Group(0xfff4c4,true,Top);
+    for(int I=0;I<3;++I)
+    {
+        const double Y=(I-1)*40.85;
+        Dials->AddInstance(FTransform(FRotator(90,0,0),{-104,Y,-20.7},{.138,.138,.024}));
+        DialGrip->AddInstance(FTransform::Identity);
+        DialIndex->AddInstance(FTransform::Identity);
+        auto* Hit=NewObject<UBoxComponent>(this);
+        Hit->SetupAttachment(Top);
+        Hit->SetRelativeLocation({-102,Y,-20.7});
+        Hit->InitBoxExtent({7,11,11});
+        Hit->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+        Hit->SetCollisionResponseToAllChannels(ECR_Ignore);
+        Hit->SetCollisionResponseToChannel(ECC_Visibility,ECR_Block);
+        Hit->RegisterComponent();
+        Stations.Add(Hit,EStation::HeatDial);
+    }
     Crust=Group(0x4b2116,false,Top);
     Juices=Group(0xffbe69,false,Top);
     PressPlate=Group(0x99bec9,false,Top);
@@ -233,7 +313,6 @@ bool ABurgerRoom::Build()
     {
         const double Angle=I*2.39996, R=15*FMath::Sqrt((I+.5)/32.);
         const FVector P(R*FMath::Cos(Angle),R*FMath::Sin(Angle),7.1);
-        Seasoning[I%2]->AddInstance(FTransform(FRotator(0,17.*I,0),P,{.013,.009,.009}));
         Crust->AddInstance(FTransform(FRotator(0,17.*I,0),P-FVector(0,0,.3),{.055,.028,.004}));
         if(I%3==1) Juices->AddInstance(FTransform(FQuat::Identity,P-FVector(0,0,.08),{.016,.014,.006}));
     }
@@ -241,7 +320,7 @@ bool ABurgerRoom::Build()
     TimerZone=Group(0x26de86,true,Top);
     TimerHand=Group(0xffffff,true,Top);
     TimerTrack->AddInstance(FTransform(FQuat::Identity,{-30,0,1},{.09,.64,.02}));
-    TimerZone->AddInstance(FTransform::Identity);
+    for(int I=0;I<4;++I) TimerZone->AddInstance(FTransform::Identity);
     TimerHand->AddInstance(FTransform::Identity);
     Marks=Group(0xffec62,true,Top);
     for(int I=0;I<3;++I)
@@ -299,24 +378,29 @@ void ABurgerRoom::Draw(const Burger::FGrill& Grid,const Burger::FTuning& Tune,FV
     using namespace Burger;
     const bool Solo=Grid.Side==1;
     const auto& Patty=Grid.Cells[0];
-    const bool Pressing=Patty.Heat==EHeat::Pressing;
-    const double Compression=Pressing?FMath::Clamp(Patty.Age/Tune.PressTime,0.,1.):0.;
-    const double Diameter=22+14*Compression;
-    const double Height=5.5*36*36/(Diameter*Diameter);
-    PressPlate->SetVisibility(Pressing);
-    if(Pressing) PressPlate->UpdateInstanceTransform(0,FTransform(FQuat::Identity,
-        {0,0,Height+2.1},{.33,.33,.017}),false,true,true);
-    const bool Seasoned=Solo && Patty.HandSeasoned && (Patty.Heat==EHeat::First || Patty.Heat==EHeat::Ready);
-    for(int I=0;I<2;++I)
+    if(LastPower!=Grid.Power)
     {
-        Seasoning[I]->SetVisibility(Seasoned);
-        if(Seasoned)
+        LastPower=Grid.Power;
+        const double Angle=(Grid.Power-2)*33.;
+        const FRotator Turn(0,0,Angle);
+        for(int I=0;I<3;++I)
         {
-            const double Fall=Patty.Heat==EHeat::Ready?0.:FMath::Max(0.,1-FMath::Square(Patty.Age/(.32+.08*I)));
-            Seasoning[I]->SetRelativeLocation({0,0,24*Fall});
+            const FVector Base(-106,(I-1)*40.85,-20.7);
+            DialGrip->UpdateInstanceTransform(I,FTransform(Turn,Base,{.024,.04,.11}),false,I==2,true);
+            DialIndex->UpdateInstanceTransform(I,FTransform(Turn,Base+Turn.RotateVector({-1.5,0,3.1}),{.01,.018,.034}),false,I==2,true);
         }
     }
-    const bool Flipped=Solo && (Patty.Heat==EHeat::Second || Patty.Heat==EHeat::Done);
+    const bool Pressing=Patty.Pressing;
+    const bool Flipped=Solo && Patty.Flips>0 && Patty.OnPlate() && !Pressing;
+    int Plate=INDEX_NONE;
+    for(int I=0;I<64;++I) if(Grid.Cells[I].Pressing){Plate=I;break;}
+    PressPlate->SetVisibility(Plate!=INDEX_NONE);
+    if(Plate!=INDEX_NONE)
+    {
+        const double Size=Solo?.34:.17;
+        PressPlate->UpdateInstanceTransform(0,FTransform(FQuat::Identity,Cell(Plate,Grid.Side,Solo?7.2:6.6),
+            {Size,Size,.016}),false,true,true);
+    }
     Crust->SetVisibility(Flipped);
     Juices->SetVisibility(Flipped);
     auto Tint=[](FBatch* Part,uint32 From,uint32 To,double Alpha)
@@ -325,18 +409,21 @@ void ABurgerRoom::Draw(const Burger::FGrill& Grid,const Burger::FTuning& Tune,FV
         if(auto* Mat=Cast<UMaterialInstanceDynamic>(Part->GetMaterial(0)))
             Mat->SetVectorParameterValue(TEXT("Color"),FMath::Lerp(Color(From),Color(To),float(Alpha)));
     };
-    if(Solo && (Patty.Heat==EHeat::First || Patty.Heat==EHeat::Ready || Flipped))
+    if(Solo && Patty.OnPlate())
     {
-        const auto Q=Patty.Quality(Tune);
-        if(Seasoned) Tint(Heat[int(EHeat::First)],0xf54152,0xbc6236,Q.Doneness/100);
-        if(Flipped)
+        const auto Q=Patty.Quality();
+        Tint(Heat[int(EHeat::First)],0xf54152,0xbc6236,Q.Doneness/100);
+        if(Patty.Flips)
         {
-            Tint(Heat[int(EHeat::Second)],0xad5630,0x29150f,Q.FirstBurnt || Q.SecondBurnt?1.:1-Q.Juice/100);
-            Tint(Crust,0xa7562a,0x32150e,Q.FirstBurnt?1.:Q.FirstCrust/100);
+            const bool Burnt=Q.FirstBurnt || Q.SecondBurnt;
+            const double Top=Patty.Face()?Q.FirstCrust:Q.SecondCrust;
+            Tint(Heat[int(EHeat::Second)],0xad5630,0x29150f,Burnt?1.:1-Q.Juice/100);
+            Tint(Crust,0xa7562a,0x32150e,Burnt?1.:Top/100);
+            Crust->SetVisibility(Flipped && Top>15);
             const double Wet=Q.Juice/100;
             Juices->SetRelativeScale3D({1,1,Wet});
             Juices->SetRelativeLocation({0,0,6.75*(1-Wet)});
-            Juices->SetVisibility(Q.Juice>20);
+            Juices->SetVisibility(Flipped && Q.Juice>20);
         }
     }
     if(!Solo && LastSide==1)
@@ -344,17 +431,18 @@ void ABurgerRoom::Draw(const Burger::FGrill& Grid,const Burger::FTuning& Tune,FV
         Tint(Heat[int(EHeat::First)],0xf54152,0,0);
         Tint(Heat[int(EHeat::Second)],0x78412b,0,0);
     }
-    const bool Show=Solo && Patty.Heat!=EHeat::Empty && Patty.Heat!=EHeat::Flying && Patty.Heat!=EHeat::Raw;
+    const bool Show=Solo && Patty.Heat!=EHeat::Empty;
     for(auto* Part:{TimerTrack,TimerZone,TimerHand}) Part->SetVisibility(Show);
     if(Show)
     {
-        const double Goal=Patty.TargetTime(Tune);
-        const double Total=Goal+Tune.PerfectWindow+.5;
-        const double Start=-30+60*Goal/Total, Length=60*Tune.PerfectWindow/Total;
-        const bool Ready=Patty.Heat==EHeat::Ready || Patty.Heat==EHeat::Done;
-        const double Time=Patty.Age+(Ready?Tune.Side:0.);
-        TimerZone->UpdateInstanceTransform(0,FTransform(FQuat::Identity,{-30,Start+Length*.5,2.2},{.08,Length/100,.006}),false,true,true);
-        TimerHand->UpdateInstanceTransform(0,FTransform(FQuat::Identity,{-30,-30+60*FMath::Min(Time/Total,1.),3},{.11,.018,.012}),false,true,true);
+        for(int I=0;I<4;++I)
+        {
+            const double Node=(I+1)*20.;
+            const bool Available=!(Patty.Tried & (1<<I)) && Patty.Cook<=Node+Tune.NodeRadius;
+            const double Width=Available?1.2*Tune.NodeRadius/100:0;
+            TimerZone->UpdateInstanceTransform(I,FTransform(FQuat::Identity,{-30,-30+.6*Node,2.2},{.08,Width,.006}),false,I==3,true);
+        }
+        TimerHand->UpdateInstanceTransform(0,FTransform(FQuat::Identity,{-30,-30+.6*FMath::Min(Patty.Cook,100.),3},{.11,.018,.012}),false,true,true);
     }
     const double Scale=Solo?2.:1.;
     bool Dirty=LastSide!=Grid.Side;
@@ -367,7 +455,7 @@ void ABurgerRoom::Draw(const Burger::FGrill& Grid,const Burger::FTuning& Tune,FV
     }
     const int Target=Grid.Target(Aim);
     const EHeat State=Target==INDEX_NONE?EHeat::Ready:Grid.Cells[Target].Heat;
-    const auto Chosen=Grid.Select(Aim,State==EHeat::Empty || State==EHeat::Done?State:EHeat::Ready);
+    const auto Chosen=Grid.Select(Aim,State,State!=EHeat::Empty && State!=EHeat::Done);
     if(Dirty || Chosen!=Previous)
     {
         Marks->ClearInstances();
@@ -381,20 +469,15 @@ void ABurgerRoom::Draw(const Burger::FGrill& Grid,const Burger::FTuning& Tune,FV
     {
         const FSlot& C=Grid.Cells[I];
         Last[I]=C.Heat;
-        if(C.Heat==EHeat::Empty || (!Dirty && C.Heat!=EHeat::Flying && C.Heat!=EHeat::Pressing)) continue;
+        if(C.Heat==EHeat::Empty || (!Dirty && C.Heat!=EHeat::Flying)) continue;
         auto* B=Heat[int(Solo && C.Heat==EHeat::Done?EHeat::Second:
             Solo && C.Heat==EHeat::Ready?EHeat::First:C.Heat)];
         FTransform Pose=PattyPose(Cell(I,Grid.Side,4),C.Heat==EHeat::Flying?C.Age/Tune.Flight:0);
-        if(C.Heat==EHeat::Raw || C.Heat==EHeat::Pressing)
-        {
-            Pose.SetScale3D({Diameter/100,Diameter/100,Height/100});
-            Pose.SetLocation({0,0,1.25+Height*.5});
-        }
-        else if(Solo) Pose.SetScale3D({.36,.36,.055});
+        if(Solo) Pose.SetScale3D({.36,.36,.055});
         if(Dirty) Indices[I]=B->AddInstance(Pose);
         else { B->UpdateInstanceTransform(Indices[I],Pose,false,false,true); Moving=true; }
     }
-    if(Moving) Heat[int(Pressing?EHeat::Pressing:EHeat::Flying)]->MarkRenderStateDirty();
+    if(Moving) Heat[int(EHeat::Flying)]->MarkRenderStateDirty();
 }
 namespace
 {

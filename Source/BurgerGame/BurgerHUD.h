@@ -31,6 +31,7 @@ private:
     class UProgressBar* Order=nullptr;
     UWidget* QualityBox=nullptr;
     UTextBlock* QualityTitle=nullptr;
+    UTextBlock* Technique=nullptr;
     UTextBlock* QualityValues[3]={};
     UProgressBar* Meters[4]={};
     void BuildQualityPanel();

@@ -30,64 +30,74 @@ const TCHAR* Ingredient(int Index)
 const TCHAR* Grade(int Hits)
 {
     static const TCHAR* const Names[]={TEXT("普通"),TEXT("良好"),TEXT("优质"),TEXT("特优"),TEXT("完美")};
-    return Names[FMath::Clamp(Hits,0,4)];
+    return Hits>4?TEXT("极品"):Names[FMath::Clamp(Hits,0,4)];
 }
 
-FPattyQuality FSlot::Quality(const FTuning& T) const
+const TCHAR* FGrill::PowerName() const
 {
-    // Age restarts on Ready/Done. Freeze the top face at takeoff and count
-    // only contact time after landing, even when a frame spans a transition.
-    const double A=Heat==EHeat::First?Age:Heat==EHeat::Ready?T.Side+Age:FirstSeconds;
-    const double B=Heat==EHeat::Second?Age:Heat==EHeat::Done?T.Side+Age:0.;
-    const double Normal=FMath::Min(A,T.Side)+FMath::Min(B,T.Side);
-    const double Extra=FMath::Max(0.,A+B-Normal);
+    static const TCHAR* const Names[]={TEXT("微火"),TEXT("小火"),TEXT("中火"),TEXT("大火"),TEXT("猛火")};
+    return Names[Power];
+}
+
+int FSlot::Node(const FTuning& T) const
+{
+    for(int I=0;I<4;++I)
+        if(!(Tried & (1<<I)) && FMath::Abs(Cook-(I+1)*20)<=T.NodeRadius+1e-7) return I;
+    return INDEX_NONE;
+}
+
+FPattyQuality FSlot::Quality() const
+{
+    auto Crust=[](double Value){return FMath::Clamp(FMath::Min(Value,210.-Value),0.,100.);};
     FPattyQuality Q;
-    Q.Doneness=FMath::Min(100.,40*Normal/T.Side+10*Extra);
-    auto Crust=[&](double Seconds,bool& Burnt)
-    {
-        const double Late=Seconds-T.Side-T.PerfectWindow;
-        Burnt=Late>.6;
-        double Value=100*FMath::Min(1.,Seconds/T.Side);
-        if(Late>1e-9) Value=FMath::Max(0.,FPattyQuality::Crisp-60*Late);
-        else if(Seconds>T.Side) Value=100-15*(Seconds-T.Side)/T.PerfectWindow;
-        return UnderPressed?Value*.70:Value;
-    };
-    Q.FirstCrust=Crust(A,Q.FirstBurnt);
-    Q.SecondCrust=Crust(B,Q.SecondBurnt);
-    const bool Squeezed=OverPressed || (Heat==EHeat::Pressing && Age>T.PressTime+T.PerfectWindow+1e-9);
-    Q.Juice=FMath::Max(0.,100-(Squeezed?24:0)-4*Normal-10*Extra);
+    Q.Doneness=FMath::Min(100.,Cook);
+    Q.FirstCrust=Crust(Brown[0]);
+    Q.SecondCrust=Crust(Brown[1]);
+    Q.FirstBurnt=Brown[0]>140;
+    Q.SecondBurnt=Brown[1]>140;
+    Q.Juice=FMath::Max(0.,100-JuiceLoss);
     return Q;
 }
 
-int FSlot::Score(const FPattyQuality& Q,bool HandLift) const
+int FSlot::Score(const FTuning& T,bool HandLift) const
 {
+    const auto Q=Quality();
     if(Heat!=EHeat::Done || Q.Juice<=0) return 0;
-    // With automatic prep, the first face replaces the seasoning point.
-    // Machines never earn the player's flip or lift points.
-    const int Prep=HandSeasoned?SeasonedOnTime:(HandFlipped && Q.FirstCrust+1e-7>=FPattyQuality::Crisp);
-    return Prep+(HandFlipped && Q.Golden())+(HandLift && Q.JustRight())+(HandLift && Q.Moist());
+    const bool PressedBoth=FMath::Min(Pressed[0],Pressed[1])+1e-7>=T.PressGoal;
+    return Criticals+PressedBoth+(HandFlipped && Q.Golden())+(HandLift && Q.JustRight())+(HandLift && Q.Moist());
 }
 
 int FGrill::Advance(double Dt,const FTuning& T)
 {
     int Landed=0;
-    for(FSlot& C:Cells)
+    for(auto& C:Cells)
     {
+        if(C.Heat==EHeat::Empty) continue;
+        double Seconds=Dt;
         if(C.Heat==EHeat::Flying)
         {
             C.Age+=Dt;
             if(C.Age+1e-9<T.Flight) continue;
-            C.Enter(EHeat::Second,FMath::Max(0.,C.Age-T.Flight));
+            Seconds=FMath::Max(0.,C.Age-T.Flight);
+            C.Enter(EHeat::Second);
             ++Landed;
         }
-        else if(C.Heat==EHeat::First || C.Heat==EHeat::Second) C.Age+=Dt;
-        else
-        {
-            if(C.Heat==EHeat::Ready || C.Heat==EHeat::Done || C.Heat==EHeat::Pressing || C.Heat==EHeat::Season) C.Age+=Dt;
-            continue;
-        }
-        if(C.Age+1e-9>=T.Side)
-            C.Enter(C.Heat==EHeat::First?EHeat::Ready:EHeat::Done,FMath::Max(0.,C.Age-T.Side));
+        C.Age+=Seconds;
+        const int Face=C.Face();
+        const double Press=C.Pressing?Seconds:0.;
+        C.Contact[Face]+=Seconds;
+        C.Pressed[Face]+=Press;
+        // Integrate with the current setting only. Changing a knob never
+        // retroactively changes heat already absorbed on either face.
+        const double Before=C.Cook;
+        C.Cook+=T.CookRate(Power)*Seconds;
+        C.Brown[Face]+=T.CrustRate(Power)*(Seconds+.35*Press);
+        const double Excess=FMath::Max(0.,C.Cook-90.)-FMath::Max(0.,Before-90.);
+        C.JuiceLoss+=.16*(C.Cook-Before)+7*Press+.9*Excess;
+        if(C.Cook>=FPattyQuality::Cooked-1e-7 && FMath::Min(C.Contact[0],C.Contact[1])>=.25-1e-7)
+            C.Heat=EHeat::Done;
+        else if(!C.Flips) C.Heat=C.Cook>=40-1e-7?EHeat::Ready:EHeat::First;
+        else C.Heat=EHeat::Second;
     }
     return Landed;
 }
@@ -98,7 +108,7 @@ int FGrill::Target(FVector2D Point) const
     return int(Point.X)+8*int(Point.Y);
 }
 
-TArray<int> FGrill::Select(FVector2D Point,EHeat State) const
+TArray<int> FGrill::Select(FVector2D Point,EHeat State,bool AllOnPlate) const
 {
     TArray<int> Result;
     if(Target(Point)==INDEX_NONE) return Result;
@@ -109,7 +119,7 @@ TArray<int> FGrill::Select(FVector2D Point,EHeat State) const
         for(int B=0;B<Span;++B)
         {
             const int I=X+A+8*(Y+B);
-            if(Cells[I].Heat==State) Result.Add(I);
+            if(AllOnPlate?Cells[I].OnPlate():Cells[I].Heat==State) Result.Add(I);
         }
     auto D=[&](int I){ return (Point-FVector2D(I%8+.5,I/8+.5)).SizeSquared(); };
     Result.Sort([&](int A,int B){ return D(A)==D(B)? A<B:D(A)<D(B); });
@@ -118,18 +128,28 @@ TArray<int> FGrill::Select(FVector2D Point,EHeat State) const
 
 int FGrill::Swing(FVector2D Point,double Now,const FTuning& T,bool Manual)
 {
+    LastCriticals=LastRolls=0;
     if(Now+1e-9<NextSwing) return 0;
-    TArray<int> Selected=Select(Point);
+    const auto Selected=Select(Point,EHeat::Ready,Manual);
     for(int I:Selected)
     {
         auto& C=Cells[I];
-        C.FirstSeconds=T.Side+C.Age;
-        C.HandFlipped=Manual;
+        const int Node=C.Node(T);
+        if(Manual && Node!=INDEX_NONE)
+        {
+            C.Tried|=1<<Node;
+            ++LastRolls;
+            if(Dice.FRand()<T.CriticalChance){ ++C.Criticals; ++LastCriticals; }
+        }
+        C.HandFlipped|=Manual;
+        ++C.Flips;
+        C.Pressing=false;
         C.Enter(EHeat::Flying);
     }
     if(Selected.Num()) NextSwing=Now+T.Cooldown;
     return Selected.Num();
 }
+
 int FRun::TakeRaw()
 {
     if(Won || Robot) return 0;
@@ -140,28 +160,23 @@ int FRun::TakeRaw()
 }
 bool FRun::StartPress(FVector2D Point)
 {
-    auto& C=Grid.Cells[0];
-    if(Won || Grid.Target(Point)!=0 || C.Heat!=EHeat::Raw) return false;
-    C.Enter(EHeat::Pressing);
-    Feedback.Broadcast(TEXT(""),0);
+    const int I=Grid.Target(Point);
+    if(Won || I==INDEX_NONE || !Grid.Cells[I].OnPlate()) return false;
+    EndPress();
+    PressTarget=I;
+    for(int J:Grid.Select(Point,EHeat::Ready,true)) Grid.Cells[J].Pressing=true;
     return true;
 }
-void FRun::EndPress(bool Cancel)
+void FRun::EndPress()
 {
-    auto& C=Grid.Cells[0];
-    if(Won || C.Heat!=EHeat::Pressing) return;
-    if(Cancel){ C.Enter(EHeat::Raw); return; }
-    const bool Good=C.InPrepZone(Tune);
-    C.UnderPressed=!Good && C.Age<Tune.PressTime;
-    C.OverPressed=!Good && !C.UnderPressed;
-    C.Enter(EHeat::Season);
-    Feedback.Broadcast(Good?TEXT("厚薄刚好"):C.UnderPressed?TEXT("压得太轻，脆壳较薄"):TEXT("压得太久，流失了肉汁"),Good?1:0);
+    for(auto& C:Grid.Cells) C.Pressing=false;
+    PressTarget=INDEX_NONE;
 }
 int FRun::Collect(int Index,bool ByHand)
 {
     const auto& C=Grid.Cells[Index];
-    const auto Q=C.Quality(Tune);
-    const int Hits=C.Score(Q,ByHand);
+    const auto Q=C.Quality();
+    const int Hits=C.Score(Tune,ByHand);
     Book.Portions.Add({Q,Hits});
     Grid.Cells[Index]={};
     ++Book.Collected;
@@ -178,24 +193,15 @@ int FRun::UseGrill(FVector2D Point)
     {
         for(int J:Grid.Select(Point,H))
         {
-            Grid.Cells[J]={Grid.Side==1?EHeat::Raw:EHeat::First,++Grid.Serial,0};
+            Grid.Cells[J]={EHeat::First,++Grid.Serial,0};
             ++N;
             if(!--Book.Raw) break;
         }
         Feedback.Broadcast(FString::Printf(TEXT("下锅 × %d"),N),0);
     }
-    else if(H==EHeat::Season)
-    {
-        auto& C=Grid.Cells[I];
-        const bool Good=C.InPrepZone(Tune);
-        C.HandSeasoned=true;
-        C.SeasonedOnTime=Good;
-        C.Enter(EHeat::First);
-        Feedback.Broadcast(Good?TEXT("调味恰好  +1"):TEXT("已撒盐和胡椒"),Good?1:0);
-        N=1;
-    }
     else if(H==EHeat::Done)
     {
+        EndPress();
         int Hits=0,Bonus=0;
         for(int J:Grid.Select(Point,H))
         {
@@ -203,7 +209,7 @@ int FRun::UseGrill(FVector2D Point)
             Bonus+=Tune.Bonus(Hits);
             ++N;
         }
-        Feedback.Broadcast(N==1?FString::Printf(TEXT("%s肉饼  ·  %d / 4    售价 %d"),Grade(Hits),Hits,Tune.Price+Bonus):
+        Feedback.Broadcast(N==1?FString::Printf(TEXT("%s肉饼  ·  %d 分    售价 %d"),Grade(Hits),Hits,Tune.Price+Bonus):
             FString::Printf(TEXT("收肉 × %d   品质加价 +%d"),N,Bonus),1);
     }
     Check();
@@ -233,7 +239,8 @@ bool FRun::Pack()
     const int Hits=Book.NextGrade();
     Book.Layers=0;
     FinishBurger();
-    Feedback.Broadcast(FString::Printf(TEXT("%s汉堡入库   售价 %d"),Grade(Hits),Tune.Price+Tune.Bonus(Hits)),2);
+    PickUp();
+    Feedback.Broadcast(FString::Printf(TEXT("端起%s汉堡   售价 %d"),Grade(Hits),Tune.Price+Tune.Bonus(Hits)),2);
     Check();
     return true;
 }
@@ -246,15 +253,24 @@ int FRun::Submit()
     Check();
     return N;
 }
-int FRun::Sell()
+int FRun::PickUp()
 {
     if(Won || !Book.Stock) return 0;
     const int N=Book.Stock;
+    Book.Carried+=N;
+    Book.CarriedBonus+=Book.StockBonus;
+    Book.Stock=Book.StockBonus=0;
+    Check();
+    return N;
+}
+int FRun::Sell()
+{
+    if(Won || !Book.Carried) return 0;
+    const int N=Book.Carried;
     LastSale=Now;
-    const int Revenue=Book.Value(Tune.Price);
-    Book.SoldBonus+=Book.StockBonus;
-    Book.StockBonus=0;
-    Book.Stock=0;
+    const int Revenue=Book.CarryValue(Tune.Price);
+    Book.SoldBonus+=Book.CarriedBonus;
+    Book.CarriedBonus=Book.Carried=0;
     Book.Sold+=N;
     Book.Coins+=Revenue;
     Won=Book.Sold>=Tune.Goal;
@@ -301,7 +317,7 @@ void FRun::Step(double Delta)
 const TArray<FOffer>& Catalog()
 {
     static const TArray<FOffer> Data={
-        {TEXT("spatula_02"),TEXT("加宽锅铲"),20,{},EEffect::Blade,2,TEXT("四格，自动压肉调味")},
+        {TEXT("spatula_02"),TEXT("加宽锅铲"),20,{},EEffect::Blade,2,TEXT("四格，批量按压翻面")},
         {TEXT("grill_02"),TEXT("扩建烤架"),40,TEXT("spatula_02"),EEffect::Grill,4,TEXT("容量 4 → 16 格")},
         {TEXT("assembly_02"),TEXT("快速装配台"),60,{},EEffect::Speed,1.2,TEXT("提交后自动拼装 1.2 秒/个")},
         {TEXT("spatula_03"),TEXT("巨型锅铲"),100,TEXT("spatula_02"),EEffect::Blade,4,TEXT("取放、翻面、收肉 ×16")},
@@ -371,7 +387,7 @@ bool FRun::Buy(int Index)
         case EEffect::Dispatch: Dispatch=true; LastSale=Now; break;
         default: return false;
     }
-    if((Grid.Side>1 || Robot) && Grid.Cells[0].Preparing()) Grid.Cells[0].Enter(EHeat::First);
+    EndPress();
     Book.Coins-=O.Cost;
     Book.Spent+=O.Cost;
     Owned.Add(O.Id);
@@ -383,14 +399,14 @@ bool FRun::Buy(int Index)
 int FRun::Flip(FVector2D Point)
 {
     if(Won) return 0;
-    int N=Grid.Swing(Point,Now,Tune);
-    if(N && Grid.Side==1)
-    {
-        const auto Q=Grid.Cells[0].Quality(Tune);
-        Feedback.Broadcast(Q.FirstBurnt?TEXT("第一面已焦，尽快煎熟出锅"):
-            Q.FirstCrust>=FPattyQuality::Crisp?TEXT("第一面金黄，煎好另一面"):TEXT("第一面脆壳不足，留意肉汁"),1);
-    }
-    else if(N) Feedback.Broadcast(FString::Printf(TEXT("%s翻面 × %d"),N>=4?TEXT("浪涌！  "):TEXT(""),N),N>=4?5:4);
+    const int N=Grid.Swing(Point,Now,Tune);
+    if(N) EndPress();
+    if(Grid.LastCriticals)
+        Feedback.Broadcast(FString::Printf(TEXT("翻面暴击！  品质 +%d"),Grid.LastCriticals),2);
+    else if(N && Grid.Side==1)
+        Feedback.Broadcast(FString::Printf(TEXT("第 %d 次翻面  ·  %s"),Grid.Cells[0].Flips,
+            Grid.LastRolls?TEXT("未触发暴击"):TEXT("两面受热继续累计")),1);
+    else if(N) Feedback.Broadcast(FString::Printf(TEXT("翻面 × %d"),N),N>=4?5:4);
     return N;
 }
 
@@ -419,7 +435,11 @@ void FRun::Automate()
     if(Dispatch)
     {
         Submit();
-        if(Book.Stock>=Tune.Batch || Now-LastSale>=Tune.SalePeriod || Book.Sold+Book.Stock>=Tune.Goal) Sell();
+        if(Book.Stock+Book.Carried>=Tune.Batch || Now-LastSale>=Tune.SalePeriod || Book.Sold+Book.Stock+Book.Carried>=Tune.Goal)
+        {
+            PickUp();
+            Sell();
+        }
     }
 }
 }

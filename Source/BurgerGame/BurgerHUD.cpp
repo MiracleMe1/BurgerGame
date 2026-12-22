@@ -122,7 +122,7 @@ void UBurgerHUD::BuildQualityPanel()
     PanelSlot->SetAnchors(FAnchors(1,.5));
     PanelSlot->SetAlignment({1,.5});
     PanelSlot->SetPosition({-24,0});
-    PanelSlot->SetSize({330,222});
+    PanelSlot->SetSize({365,302});
     auto* Body=WidgetTree->ConstructWidget<UCanvasPanel>();
     Frame->SetContent(Body);
     auto Place=[&](UWidget* Child,double X,double Y,double W,double H)
@@ -136,7 +136,7 @@ void UBurgerHUD::BuildQualityPanel()
         auto* Block=WidgetTree->ConstructWidget<UTextBlock>();
         Block->SetText(FText::FromString(Name));
         Block->SetFontSize(16);
-        Place(Block,0,Y,294,30);
+        Place(Block,0,Y,329,30);
         return Block;
     };
     QualityTitle=Label(TEXT(""),0);
@@ -152,9 +152,13 @@ void UBurgerHUD::BuildQualityPanel()
         {
             auto* Bar=WidgetTree->ConstructWidget<UProgressBar>();
             Meters[I==2?3:I+J]=Bar;
-            Place(Bar,J*151,Y+31,I==1?143:294,10);
+            Place(Bar,J*168,Y+31,I==1?161:329,10);
         }
     }
+    Technique=WidgetTree->ConstructWidget<UTextBlock>();
+    Technique->SetFontSize(14);
+    Technique->SetColorAndOpacity(FLinearColor(.4f,1,.89f));
+    Place(Technique,0,206,330,77);
     QualityBox->SetVisibility(ESlateVisibility::Collapsed);
 }
 
@@ -169,22 +173,28 @@ void UBurgerHUD::RefreshQuality()
     const bool Visible=Pilot->Panel==EPanel::Play && !Pilot->Mode->Perf && (Active || Pending);
     QualityBox->SetVisibility(Visible?ESlateVisibility::SelfHitTestInvisible:ESlateVisibility::Collapsed);
     if(!Visible) return;
-    const auto Q=Active?G.Cells[I].Quality(R.Tune):R.Book.Portions[0].Quality;
+    const auto Q=Active?G.Cells[I].Quality():R.Book.Portions[0].Quality;
     const bool Lift=Active && G.Cells[I].Heat==EHeat::Done;
     FString Title;
     if(!Active || Lift)
     {
-        const int Points=Active?G.Cells[I].Score(Q,true):R.Book.NextGrade();
+        const int Points=Active?G.Cells[I].Score(R.Tune,true):R.Book.NextGrade();
         Title=FString::Printf(TEXT("%s   /   %s   %d 金币"),Lift?TEXT("现在出锅"):TEXT("待装肉饼"),Grade(Points),R.Tune.Price+R.Tune.Bonus(Points));
     }
     else
     {
         const auto& C=G.Cells[I];
-        const TCHAR* Step=C.Preparing()?TEXT("准备"):C.Heat==EHeat::Flying?TEXT("翻面中"):
-            C.Heat==EHeat::Second?TEXT("第二面"):TEXT("第一面");
-        Title=FString::Printf(TEXT("肉饼   /   %s"),Step);
-        if(C.HandSeasoned) Title+=C.SeasonedOnTime?TEXT("    调味 +1"):TEXT("    已调味");
+        Title=FString::Printf(TEXT("%s   /   %s   ·   翻面 %d 次"),G.PowerName(),
+            C.Heat==EHeat::Flying?TEXT("腾空"):C.Pressing?TEXT("按压中"):C.Face()?TEXT("反面"):TEXT("正面"),C.Flips);
     }
+    if(Active)
+    {
+        const auto& C=G.Cells[I];
+        Technique->SetText(FText::FromString(FString::Printf(
+            TEXT("正 / 反  ·  煎制 %.1f / %.1f 秒\n按压 %.2f / %.2f 秒    暴击 +%d\n翻面节点   20 / 40 / 60 / 80%%"),
+            C.Contact[0],C.Contact[1],C.Pressed[0],C.Pressed[1],C.Criticals)));
+    }
+    else Technique->SetText(FText::FromString(FString::Printf(TEXT("品质 %d 分    出锅后品质锁定"),R.Book.NextGrade())));
     QualityTitle->SetText(FText::FromString(Title));
     const FLinearColor Gold(1,.52f,.08f), Mint(.13f,1,.56f), Red(1,.14f,.08f), Blue(.1f,.72f,1);
     auto Meter=[&](int Index,double Value,FLinearColor Color)
@@ -285,8 +295,9 @@ void UBurgerHUD::Refresh(ABurgerPilot* P)
     FString Quality=FString::Printf(TEXT("库存价值 %d 金币"),B.Value(R.Tune.Price));
     if(!B.Portions.IsEmpty()) Quality+=FString::Printf(TEXT("    待装肉饼 %s · %d 金币"),
         Burger::Grade(B.NextGrade()),R.Tune.Price+R.Tune.Bonus(B.NextGrade()));
-    if(R.Grid.Side==1 && !R.Robot && B.Portions.IsEmpty())
-        Quality+=FString::Printf(TEXT("    汉堡售价 %d ～ %d 金币"),R.Tune.Price,R.Tune.Price+R.Tune.Bonus(4));
+    Quality+=FString::Printf(TEXT("    火力 %d / 5  %s    端餐 %d  ·  %d 金币    %s"),
+        R.Grid.Power+1,R.Grid.PowerName(),B.Carried,B.CarryValue(R.Tune.Price),
+        P->Sprinting?(R.Now<P->DashUntil?TEXT("冲刺！"):TEXT("快跑")):R.Now<P->DashReady?TEXT("冲刺恢复中"):TEXT("Shift 冲刺"));
     Stats->SetText(FText::FromString(FString::Printf(
         TEXT("深海汉堡社    /    %02d:%02d      金币 %d      已售 %d / %d\n生肉 %d    熟肉 %d    %s    库存 %d    累计制作 %d\n锅铲 ×%d    烤架 %d 格    制作 %.1f /分    销售 %.1f /分    TAB 升级    P / ESC 暂停\n%s"),
         int(R.Now)/60,int(R.Now)%60,B.Coins,B.Sold,R.Tune.Goal,B.Raw,B.Meat,*Assembly,B.Stock,B.Made,R.Grid.Width*R.Grid.Width,R.Grid.Side*R.Grid.Side,R.Rate(false),R.Rate(true),*Quality)));

@@ -3,6 +3,7 @@
 #include "Misc/AutomationTest.h"
 #include "BurgerWorld.h"
 #include "BurgerHUD.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "Components/Button.h"
 #include "Components/Slider.h"
 #include "Misc/ConfigCacheIni.h"
@@ -23,7 +24,7 @@ BURGER_TEST(Cooking)
     auto& T=R.Tune;
     TestEqual(TEXT("fill"),G.Load(),4);
     G.Advance(1.999,T);
-    TestEqual(TEXT("raw"),G.Swing({.5,.5},0,T),0);
+    TestEqual(TEXT("raw"),G.Swing({.5,.5},0,T,false),0);
     G.Advance(.001,T);
     TestEqual(TEXT("ready"),G.Count(EHeat::Ready),4);
     for(int I=0;I<4;++I)
@@ -42,139 +43,142 @@ BURGER_TEST(Cooking)
 BURGER_TEST(Quality)
 {
     FRun R;
+    R.Tune.CriticalChance=1;
     const FVector2D P(.5,.5);
-    TestEqual(TEXT("one tile"),R.Grid.Count(EHeat::Empty),1);
-    auto Cook=[&](double PressOffset,double SeasonOffset,double FlipDelay,double LiftDelay,int Hits)
+    TestEqual(TEXT("take one"),R.TakeRaw(),1);
+    TestEqual(TEXT("capacity"),R.TakeRaw(),0);
+    R.UseGrill(P);
+    const auto& C=R.Grid.Cells[0];
+    for(int I=0;I<4;++I)
     {
-        TestEqual(TEXT("take"),R.TakeRaw(),1);
-        TestEqual(TEXT("one limit"),R.TakeRaw(),0);
-        TestEqual(TEXT("load"),R.UseGrill(P),1);
-        TestEqual(TEXT("busy"),R.TakeRaw(),0);
-        R.Step(3);
-        TestEqual(TEXT("cannot skip prep"),R.Flip(P),0);
-        TestFalse(TEXT("aim required"),R.StartPress({1,1}));
-        TestTrue(TEXT("press"),R.StartPress(P));
-        R.Step(.3);
-        R.EndPress(true);
-        TestTrue(TEXT("release after cancel"),R.StartPress(P));
-        R.Step(R.Tune.PressTime+PressOffset);
-        R.EndPress(false);
-        TestFalse(TEXT("cannot press twice"),R.StartPress(P));
-        R.Step(R.Tune.SeasonTime+SeasonOffset);
-        TestEqual(TEXT("season"),R.UseGrill(P),1);
-        TestEqual(TEXT("cannot season twice"),R.UseGrill(P),0);
-        R.Step(R.Tune.Side+FlipDelay);
+        TestTrue(TEXT("hold right"),R.StartPress(P));
+        R.Step(.22);
+        R.EndPress();
+        R.Step(.78);
+        TestEqual(TEXT("next node"),C.Node(R.Tune),I);
+        const auto Q=C.Quality();
         TestEqual(TEXT("flip"),R.Flip(P),1);
-        R.Step(R.Tune.Flight+R.Tune.Side+LiftDelay);
-        TestEqual(TEXT("lift"),R.UseGrill(P),1);
-        TestEqual(TEXT("grade"),R.Book.Portions.Last().Points,Hits);
-    };
-    const double W=R.Tune.PerfectWindow;
-    Cook(W,W,W,W,4);
-    Cook(-.1,0,0,0,3);
-    Cook(0,W+.001,W+.001,0,2);
-    Cook(0,-.1,W+.001,W+.001,1);
-    Cook(5,5,5,5,0);
-    R.Step(20);
-    for(int Value:{12,10,8,6,5})
-    {
-        const int Before=R.Book.Value(5);
-        for(int I=0;I<LayerCount;++I) R.AddLayer(I);
-        TestTrue(TEXT("pack"),R.Pack());
-        TestEqual(TEXT("individual price"),R.Book.Value(5)-Before,Value);
+        TestEqual(TEXT("one crit per node"),C.Criticals,I+1);
+        TestFalse(TEXT("air cannot press"),R.StartPress(P));
+        TestEqual(TEXT("no double flip"),R.Flip(P),0);
+        R.Step(R.Tune.Flight);
+        TestTrue(TEXT("flight freezes heat"),FMath::IsNearlyEqual(C.Cook,Q.Doneness,1e-5));
     }
-    TestEqual(TEXT("batch"),R.Sell(),5);
-    TestEqual(TEXT("sum"),R.Book.Coins,41);
-    TestEqual(TEXT("bonus reset"),R.Book.Value(5),0);
-    TestEqual(TEXT("no double sale"),R.Sell(),0);
-    Cook(0,0,0,0,4);
-    R.Assembler=true;
-    R.Submit();
-    R.Step(R.Tune.Assembly);
-    TestEqual(TEXT("assembler keeps grade"),R.Book.Value(5),12);
-    TestTrue(TEXT("wide upgrade"),R.Buy(0));
-    TestEqual(TEXT("four tiles"),R.Grid.Count(EHeat::Empty),4);
+    TestTrue(TEXT("contact adds on both faces"),FMath::IsNearlyEqual(C.Contact[0],2.) && FMath::IsNearlyEqual(C.Contact[1],2.));
+    TestTrue(TEXT("press time accumulates"),FMath::IsNearlyEqual(C.Pressed[0],.44) && FMath::IsNearlyEqual(C.Pressed[1],.44));
+    TestEqual(TEXT("all nodes spent"),C.Node(R.Tune),INDEX_NONE);
+    TestEqual(TEXT("base plus four crits"),C.Score(R.Tune,true),8);
+    TestEqual(TEXT("lift"),R.UseGrill(P),1);
+    TestEqual(TEXT("quality preserved"),R.Book.NextGrade(),8);
+    for(int I=0;I<LayerCount;++I) R.AddLayer(I);
+    R.Pack();
+    TestEqual(TEXT("not paid before delivery"),R.Book.Coins,0);
+    TestEqual(TEXT("carry crits"),R.Book.CarryValue(5),20);
+    TestEqual(TEXT("deliver"),R.Sell(),1);
+    TestEqual(TEXT("money"),R.Book.Coins,20);
+    TestEqual(TEXT("no double payment"),R.Sell(),0);
     return true;
 }
+
 BURGER_TEST(PattyMeters)
 {
     FRun R;
-    const auto& T=R.Tune;
+    R.Tune.CriticalChance=0;
     const FVector2D P(.5,.5);
+    R.Grid.Load();
     const auto& C=R.Grid.Cells[0];
-    auto Start=[&](double Press)
-    {
-        R.TakeRaw();
-        R.UseGrill(P);
-        R.StartPress(P);
-        R.Step(Press);
-        R.EndPress(false);
-        R.Step(T.SeasonTime);
-        R.UseGrill(P);
-    };
-    Start(T.PressTime);
-    R.Step(T.Side);
-    const auto First=C.Quality(T);
-    TestTrue(TEXT("only one crust"),First.FirstCrust>99 && First.SecondCrust==0 && !First.JustRight());
+    R.Step(1);
     R.Flip(P);
-    R.Step(T.Flight*.7);
-    const auto Air=C.Quality(T);
-    TestTrue(TEXT("no heating in flight"),Air.Juice==First.Juice && Air.Doneness==First.Doneness && Air.FirstCrust==First.FirstCrust);
-    R.Step(T.Flight*.3+T.Side*.75);
-    const auto Half=C.Quality(T);
-    TestTrue(TEXT("underside cooks after landing"),Half.FirstCrust==First.FirstCrust && Half.SecondCrust>0 && Half.Juice<Air.Juice);
-    TestEqual(TEXT("no raw collection"),R.UseGrill(P),0);
-    R.Step(T.Side*.25);
-    const auto Best=C.Quality(T);
-    TestTrue(TEXT("perfect"),Best.JustRight() && Best.Golden() && Best.Moist() && C.Score(Best,true)==4);
-    R.Step(2.5);
-    const auto Late=C.Quality(T);
-    TestTrue(TEXT("second face burns, first stays golden"),Late.SecondBurnt && !Late.FirstBurnt && Late.FirstCrust==Best.FirstCrust);
-    TestTrue(TEXT("overcooking lowers price"),!Late.Moist() && !Late.JustRight() && C.Score(Late,true)<4);
-    R.UseGrill(P);
-    Start(.2);
-    R.Step(T.Side);
+    R.Step(R.Tune.Flight);
+    R.Tune.CriticalChance=1;
     R.Flip(P);
-    R.Step(T.Flight+T.Side);
-    const auto Thin=C.Quality(T);
-    TestTrue(TEXT("light press costs crust only"),!Thin.Golden() && Thin.Moist() && Thin.JustRight());
-    R.UseGrill(P);
-    Start(T.PressTime+T.PerfectWindow+.3);
-    R.Step(T.Side);
+    TestEqual(TEXT("misses cannot reroll"),C.Criticals,0);
+    R.Step(R.Tune.Flight);
+    R.StartPress(P);
+    R.Step(.5);
     R.Flip(P);
-    R.Step(T.Flight+T.Side);
-    const auto Dry=C.Quality(T);
-    TestTrue(TEXT("long press costs juice only"),Dry.Golden() && !Dry.Moist() && Dry.JustRight());
+    TestFalse(TEXT("flip releases press"),C.Pressing);
+    R.Step(R.Tune.Flight+.6);
+    TestEqual(TEXT("not ready"),R.UseGrill(P),0);
+    R.Step(2);
+    TestTrue(TEXT("cooked"),C.Quality().JustRight());
+    R.Step(3);
+    TestTrue(TEXT("overcook dries and burns"),!C.Quality().Moist() && C.Quality().SecondBurnt);
     R.UseGrill(P);
-    R.Step(20);
-    TestTrue(TEXT("FIFO keeps frozen quality"),R.Book.Portions.Num()==3 && R.Book.Portions[0].Quality.Juice==Late.Juice &&
-        R.Book.Portions[1].Quality.FirstCrust==Thin.FirstCrust && R.Book.Portions[2].Quality.Juice==Dry.Juice);
+    const auto Juice=R.Book.Portions[0].Quality.Juice;
+    R.Step(30);
+    TestEqual(TEXT("off heat frozen"),R.Book.Portions[0].Quality.Juice,Juice);
     return true;
 }
+
+BURGER_TEST(Power)
+{
+    FRun R;
+    R.Grid.Load();
+    auto& G=R.Grid;
+    const auto& C=G.Cells[0];
+    TestEqual(TEXT("clamp low"),G.AdjustPower(-9),0);
+    R.Step(1);
+    TestTrue(TEXT("simmer cooks without crust"),C.Cook>0 && C.Brown[0]==0);
+    const double Before=C.Cook;
+    TestEqual(TEXT("clamp high"),G.AdjustPower(9),4);
+    TestEqual(TEXT("no retroactive heating"),C.Cook,Before);
+    R.Step(1);
+    TestTrue(TEXT("crust accelerates faster"),(C.Cook-Before)/20<C.Brown[0]/40);
+    const auto& T=R.Tune;
+    for(int I=1;I<5;++I)
+        TestTrue(TEXT("increasing rates"),T.CookRate(I)>T.CookRate(I-1) && T.CrustRate(I)>T.CrustRate(I-1));
+    TestTrue(TEXT("low suppresses crust more"),T.CrustRate(1)/T.CrustRate(2)<T.CookRate(1)/T.CookRate(2));
+    FGrill A,B;
+    A.Load(); B.Load();
+    A.Cells[0].Pressing=B.Cells[0].Pressing=true;
+    A.Advance(3,T);
+    for(int I=0;I<300;++I) B.Advance(.01,T);
+    TestTrue(TEXT("time independent of frame rate"),FMath::IsNearlyEqual(A.Cells[0].Brown[0],B.Cells[0].Brown[0],1e-6));
+    return true;
+}
+
 BURGER_TEST(PrepUpgrade)
 {
     FRun R;
-    R.Book.Made=R.Book.Stock=R.Book.Collected=4;
-    R.Sell();
     const FVector2D P(.5,.5);
+    R.Book.Made=R.Book.Stock=R.Book.Collected=4;
+    TestEqual(TEXT("cannot sell storage remotely"),R.Sell(),0);
+    R.PickUp();
+    R.Sell();
     R.TakeRaw();
     R.UseGrill(P);
     R.StartPress(P);
     R.Step(1);
-    R.EndPress(false);
-    TestTrue(TEXT("expand mid seasoning"),R.Buy(0));
-    R.Step(2);
+    TestTrue(TEXT("expand while pressing"),R.Buy(0));
+    TestFalse(TEXT("press released"),R.Grid.Cells[0].Pressing);
+    TestTrue(TEXT("retains progress"),R.Grid.Cells[0].Cook>19);
+    R.Step(1);
     TestEqual(TEXT("kept patty"),R.Flip(P),1);
     R.Step(2.5);
     TestEqual(TEXT("lift"),R.UseGrill(P),1);
-    TestEqual(TEXT("partial prep and batch score"),R.Book.NextGrade(),4);
     R.TakeRaw();
     TestEqual(TEXT("batch loads four"),R.UseGrill(P),4);
-    R.Step(2);
+    R.StartPress(P);
+    R.Step(.5);
+    R.EndPress();
+    R.Step(1.5);
     TestEqual(TEXT("batch flips four"),R.Flip(P),4);
-    R.Step(2.5);
+    R.Step(R.Tune.Flight);
+    R.StartPress(P);
+    R.Step(.5);
+    R.EndPress();
+    R.Step(1.5);
     TestEqual(TEXT("batch lifts four"),R.UseGrill(P),4);
-    TestEqual(TEXT("batch can earn full price"),R.Book.Portions.Last().Points,4);
+    TestTrue(TEXT("batch scores independently"),R.Book.Portions.Last().Points>=3);
+    R.Assembler=true;
+    R.Submit();
+    R.Step(R.Tune.Assembly*5);
+    const int Value=R.Book.Value(5);
+    TestTrue(TEXT("stock preserves quality"),Value>25 && !R.Sell());
+    TestEqual(TEXT("pick up order"),R.PickUp(),5);
+    R.Sell();
+    TestEqual(TEXT("stock price"),R.Book.Coins,Value);
     return true;
 }
 BURGER_TEST(FirstSale)
@@ -214,7 +218,7 @@ BURGER_TEST(FirstSale)
             R.Step(5);
             TestEqual(TEXT("wait preserves layers"),R.Book.Layers,I+1);
             TestEqual(TEXT("only layer two costs meat"),R.Book.Meat,4-N-int(I>=1));
-            TestEqual(TEXT("not stocked yet"),R.Book.Stock,N);
+            TestEqual(TEXT("not stocked yet"),R.Book.Carried,N);
         }
         TestTrue(TEXT("pack"),R.Pack());
         TestFalse(TEXT("cannot pack twice"),R.Pack());
@@ -263,6 +267,7 @@ BURGER_TEST(Store)
     TestFalse(TEXT("duplicate"),Valid(D));
     TestFalse(TEXT("poor"),R.Buy(0));
     R.Book.Collected=R.Book.Made=R.Book.Stock=274;
+    R.PickUp();
     R.Sell();
     TestFalse(TEXT("locked"),R.Buy(6));
     R.Grid.Width=2;
@@ -287,13 +292,14 @@ BURGER_TEST(Store)
     TestEqual(TEXT("robot uses held meat"),R.Book.Raw,0);
     TestTrue(TEXT("progress"),FMath::IsNearlyEqual(R.Book.Progress,.5));
     R.Step(.6);
-    TestEqual(TEXT("completed faster"),R.Book.Stock,2);
+    TestEqual(TEXT("completed faster"),R.Book.Stock+R.Book.Carried,2);
     return true;
 }
 BURGER_TEST(Automation)
 {
     FRun R;
     R.Book.Collected=R.Book.Made=R.Book.Stock=274;
+    R.PickUp();
     R.Sell();
     R.Buy(5);
     R.Step(4);
@@ -318,6 +324,7 @@ BURGER_TEST(Win)
     {
         FRun R;
         R.Book.Collected=R.Book.Stock=R.Book.Made=499;
+        R.PickUp();
         R.Sell();
         TestFalse(TEXT("499"),R.Won);
         R.Book.Collected+=Extra; R.Book.Meat=Extra; R.Book.Portions.AddDefaulted(Extra);
@@ -350,10 +357,6 @@ BURGER_TEST(FullRun)
             if(R.Robot && R.Book.Stock>=4){ Stage=2; At=R.Now+1.5; continue; }
             if(R.Robot && R.Book.Meat){ Stage=1; At=R.Now+1.5; continue; }
             if(R.Robot) continue;
-            const auto& Patty=R.Grid.Cells[0];
-            if(Patty.Heat==EHeat::Raw){ R.StartPress({.5,.5}); At=R.Now+1.; continue; }
-            if(Patty.Heat==EHeat::Pressing){ R.EndPress(false); At=R.Now+.9; continue; }
-            if(Patty.Heat==EHeat::Season){ R.UseGrill({.5,.5}); continue; }
             if(!R.Grid.Count(EHeat::Empty) || R.Grid.Count(EHeat::Ready) || R.Grid.Count(EHeat::Done) || R.Book.Meat)
             {
                 if(R.Grid.Count(EHeat::Empty)==R.Grid.Side*R.Grid.Side && R.Book.Meat)
@@ -382,6 +385,7 @@ BURGER_TEST(FullRun)
         }
         else
         {
+            R.PickUp();
             if(R.Sell() && !First) First=R.Now;
             while(Next<8 && R.Reason(Next).IsEmpty())
             {
@@ -437,7 +441,10 @@ BURGER_TEST(World)
     if(!TestTrue(TEXT("mapped"),S && P->Mapping && S->HasMappingContext(P->Mapping))) return false;
     if(!TestTrue(TEXT("widget blueprint loaded"),P->View && P->View->GetClass()->GetName()==TEXT("WBP_HUD_C"))) return false;
     const auto& Keys=P->Mapping->GetMappings();
-    TestEqual(TEXT("keys"),Keys.Num(),20);
+    TestEqual(TEXT("keys"),Keys.Num(),23);
+    TestTrue(TEXT("right mouse and wheel"),Keys.ContainsByPredicate([](const auto& K){return K.Key==EKeys::RightMouseButton;}) &&
+        Keys.ContainsByPredicate([](const auto& K){return K.Key==EKeys::MouseScrollUp;}) &&
+        Keys.ContainsByPredicate([](const auto& K){return K.Key==EKeys::MouseScrollDown;}));
     const auto* PauseKey=Keys.FindByPredicate([](const auto& Item){return Item.Key==EKeys::P;});
     const auto* EscapeKey=Keys.FindByPredicate([](const auto& Item){return Item.Key==EKeys::Escape;});
     TestTrue(TEXT("PIE pause shortcut"),PauseKey && EscapeKey && PauseKey->Action==EscapeKey->Action);
@@ -491,6 +498,14 @@ BURGER_TEST(World)
         P->SetSensitivityPercent(OriginalPercent);
         P->RotationInput=SavedInput;
         if(!TestTrue(TEXT("six stations"),M->Room && M->Room->Fixtures.Num()==6 && M->Room->Grill && M->Room->Tiles)) return false;
+        auto* Move=CastChecked<ABurgerCook>(P->GetPawn())->GetCharacterMovement();
+        P->Press(FInputActionValue(true),6);
+        TestEqual(TEXT("dash"),Move->MaxWalkSpeed,M->Run.Tune.Dash);
+        P->Release(6);
+        TestEqual(TEXT("walk"),Move->MaxWalkSpeed,M->Run.Tune.Walk);
+        P->Press(FInputActionValue(true),6);
+        TestEqual(TEXT("cooldown still sprints"),Move->MaxWalkSpeed,M->Run.Tune.Sprint);
+        P->Release(6);
         TestEqual(TEXT("initial"),M->Room->Tiles->GetInstanceCount(),1);
         auto* Room=M->Room.Get();
         if(!TestTrue(TEXT("cold room and both sliding doors"),Room->ColdRoom && Room->Doors[0] && Room->Doors[1])) return false;
